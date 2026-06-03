@@ -1,6 +1,12 @@
 import { spawn } from "node:child_process";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const serverDir = resolve(__dirname, "..", "..", "server");
 
 const commands = [
+  { name: "server-bundle", command: "vp", args: ["pack", "--watch"], cwd: serverDir },
   { name: "desktop-bundle", command: "vp", args: ["pack", "--watch"] },
   { name: "desktop-electron", command: "node", args: ["scripts/dev-electron.mjs"] },
 ];
@@ -19,10 +25,11 @@ function stopChildren(signal = "SIGTERM") {
   }
 }
 
-for (const { name, command, args } of commands) {
+for (const { name, command, args, cwd } of commands) {
   const child = spawn(command, args, {
     stdio: "inherit",
     env: process.env,
+    ...(cwd ? { cwd } : {}),
   });
 
   children.add(child);
