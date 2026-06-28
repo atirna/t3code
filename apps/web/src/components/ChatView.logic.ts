@@ -74,14 +74,30 @@ export function shouldWriteThreadErrorToCurrentServerThread(input: {
   );
 }
 
-export function buildThreadTurnInterruptInput(thread: Pick<Thread, "id" | "session">): {
+export function buildThreadTurnInterruptInput(
+  thread: Pick<Thread, "id" | "session" | "latestTurn">,
+): {
   threadId: ThreadId;
   turnId?: TurnId;
 } {
-  const runningTurnId = thread.session?.status === "running" ? thread.session.activeTurnId : null;
+  const session = thread.session;
+  const sessionActiveTurnId =
+    session &&
+    (session.status === "running" || session.status === "starting") &&
+    session.activeTurnId !== null
+      ? session.activeTurnId
+      : null;
+  const latestRunningTurnId =
+    session?.status === "running" &&
+    thread.latestTurn?.state === "running" &&
+    thread.latestTurn.turnId
+      ? thread.latestTurn.turnId
+      : null;
+  const activeTurnId = sessionActiveTurnId ?? latestRunningTurnId;
+
   return {
     threadId: thread.id,
-    ...(runningTurnId !== null ? { turnId: runningTurnId } : {}),
+    ...(activeTurnId !== null ? { turnId: activeTurnId } : {}),
   };
 }
 

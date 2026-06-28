@@ -1,0 +1,13 @@
+{
+  "defaultRepo": "/Users/atirna/Developer/agent-room",
+  "channels": {
+    "agent-room": {
+      "repo": "/Users/atirna/Developer/agent-room",
+      "label": "agent-room"
+    },
+    "market-research": {
+      "repo": "/Users/atirna/Developer/market-research-agents",
+      "label": "market-research-agents"
+    }
+  }
+}

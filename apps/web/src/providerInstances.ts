@@ -22,6 +22,7 @@ import {
   type ServerSettings,
   type ServerProviderState,
 } from "@t3tools/contracts";
+import { driverKindForAgent, type AgentHandle } from "@t3tools/shared/agentRouting";
 
 import { formatProviderDriverKindLabel } from "./providerModels";
 
@@ -274,6 +275,22 @@ export function resolveSelectableProviderInstance(
     return instanceId;
   }
   return entries.find((entry) => entry.enabled && entry.isAvailable)?.instanceId;
+}
+
+/**
+ * Pick the first enabled, available provider instance for an @agent handle.
+ * Respects settings overlays and prefers each driver's default instance.
+ */
+export function resolveEnabledInstanceForAgent(
+  providers: ReadonlyArray<ServerProvider>,
+  settings: Pick<ServerSettings, "providerInstances" | "providers">,
+  handle: AgentHandle,
+): ProviderInstanceEntry | undefined {
+  const driverKind = driverKindForAgent(handle);
+  const entries = sortProviderInstanceEntries(
+    applyProviderInstanceSettings(deriveProviderInstanceEntries(providers), settings),
+  ).filter((entry) => entry.driverKind === driverKind && entry.enabled && entry.isAvailable);
+  return entries[0];
 }
 
 /**

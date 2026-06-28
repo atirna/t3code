@@ -92,6 +92,46 @@ describe("buildThreadTurnInterruptInput", () => {
       threadId,
     });
   });
+
+  it("includes activeTurnId while the session is starting", () => {
+    const activeTurnId = TurnId.make("turn-starting");
+
+    expect(
+      buildThreadTurnInterruptInput(
+        makeThread({
+          session: {
+            ...readySession,
+            status: "starting",
+            activeTurnId,
+          },
+        }),
+      ),
+    ).toEqual({ threadId, turnId: activeTurnId });
+  });
+
+  it("falls back to latest running turn when activeTurnId is missing", () => {
+    const activeTurnId = TurnId.make("turn-running-fallback");
+
+    expect(
+      buildThreadTurnInterruptInput(
+        makeThread({
+          session: {
+            ...readySession,
+            status: "running",
+            activeTurnId: null,
+          },
+          latestTurn: {
+            turnId: activeTurnId,
+            state: "running",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: null,
+            assistantMessageId: null,
+          },
+        }),
+      ),
+    ).toEqual({ threadId, turnId: activeTurnId });
+  });
 });
 
 describe("deriveComposerSendState", () => {

@@ -87,6 +87,13 @@ describe("splitPromptIntoComposerSegments", () => {
     ]);
   });
 
+  it("splits agent routing tokens followed by whitespace into agent segments", () => {
+    expect(splitPromptIntoComposerSegments("@cursor fix auth please")).toEqual([
+      { type: "agent", handle: "cursor", source: "@cursor" },
+      { type: "text", text: " fix auth please" },
+    ]);
+  });
+
   it("splits skill tokens followed by whitespace into skill segments", () => {
     expect(splitPromptIntoComposerSegments("Use $review-follow-up please")).toEqual([
       { type: "text", text: "Use " },

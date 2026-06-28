@@ -1,0 +1,39 @@
+{
+  "name": "@t3tools/agent-room",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts"
+    },
+    "./channel-map": {
+      "types": "./src/channel-map.ts",
+      "import": "./src/channel-map.ts"
+    },
+    "./prepare-turn": {
+      "types": "./src/coordination/prepare-turn.ts",
+      "import": "./src/coordination/prepare-turn.ts"
+    },
+    "./conversation": {
+      "types": "./src/conversation/index.ts",
+      "import": "./src/conversation/index.ts"
+    },
+    "./team": {
+      "types": "./src/team/index.ts",
+      "import": "./src/team/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsgo --noEmit",
+    "test": "vp test run"
+  },
+  "dependencies": {
+    "@t3tools/contracts": "workspace:*",
+    "@t3tools/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "vite-plus": "catalog:"
+  }
+}

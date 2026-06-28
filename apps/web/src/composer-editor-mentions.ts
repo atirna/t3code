@@ -18,6 +18,11 @@ export type ComposerPromptSegment =
       source: string;
     }
   | {
+      type: "agent";
+      handle: string;
+      source: string;
+    }
+  | {
       type: "skill";
       name: string;
     }
@@ -145,6 +150,12 @@ function splitPromptTextIntoComposerSegments(text: string): ComposerPromptSegmen
       segments.push({
         type: "mention",
         path: match.value,
+        source: match.source,
+      });
+    } else if (match.type === "agent") {
+      segments.push({
+        type: "agent",
+        handle: match.value,
         source: match.source,
       });
     } else {

@@ -77,6 +77,12 @@ import * as ProviderRegistry from "./provider/Services/ProviderRegistry.ts";
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
+import { bootstrapAgentRoomChannelProjects } from "./coordination/ChannelBootstrap.ts";
+import { enrichThreadTurnStartCommand } from "./coordination/TurnCoordination.ts";
+import {
+  isAgentRoomEnabledSync,
+  resolveAgentRoomConfigPathsSync,
+} from "./coordination/pathsSync.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
@@ -881,19 +887,92 @@ const makeWsRpcLayer = (
           );
         });
 
+      const dispatchAgentRoomTurnStart = (
+        command: Extract<OrchestrationCommand, { type: "thread.turn.start" }>,
+      ): Effect.Effect<{ readonly sequence: number }, OrchestrationDispatchCommandError> =>
+        Effect.gen(function* () {
+          const configPaths = resolveAgentRoomConfigPathsSync({
+            cwd: config.cwd,
+            baseDir: config.baseDir,
+          });
+          if (!isAgentRoomEnabledSync(configPaths)) {
+            return yield* orchestrationEngine.dispatch(command);
+          }
+
+          const threadOption = yield* projectionSnapshotQuery.getThreadShellById(command.threadId);
+          if (Option.isNone(threadOption)) {
+            return yield* orchestrationEngine.dispatch(command);
+          }
+
+          const projectOption = yield* projectionSnapshotQuery.getProjectShellById(
+            threadOption.value.projectId,
+          );
+          if (Option.isNone(projectOption)) {
+            return yield* orchestrationEngine.dispatch(command);
+          }
+
+          const enriched = enrichThreadTurnStartCommand({
+            command,
+            thread: threadOption.value,
+            project: projectOption.value,
+            agentsConfigPath: configPaths.agentsPath,
+          });
+
+          if (!enriched.ok) {
+            return yield* new OrchestrationDispatchCommandError({
+              message: enriched.error.message,
+              cause: enriched.error,
+            });
+          }
+
+          if (enriched.value.branch !== undefined || enriched.value.worktreePath !== undefined) {
+            yield* orchestrationEngine.dispatch({
+              type: "thread.meta.update",
+              commandId: yield* serverCommandId("agent-room-thread-meta"),
+              threadId: command.threadId,
+              ...(enriched.value.branch !== undefined ? { branch: enriched.value.branch } : {}),
+              ...(enriched.value.worktreePath !== undefined
+                ? { worktreePath: enriched.value.worktreePath }
+                : {}),
+            });
+          }
+
+          const normalizedModelSelection = enriched.value.command.modelSelection;
+          if (
+            normalizedModelSelection &&
+            (threadOption.value.modelSelection.instanceId !== normalizedModelSelection.instanceId ||
+              threadOption.value.modelSelection.model !== normalizedModelSelection.model)
+          ) {
+            yield* orchestrationEngine.dispatch({
+              type: "thread.meta.update",
+              commandId: yield* serverCommandId("agent-room-thread-model"),
+              threadId: command.threadId,
+              modelSelection: normalizedModelSelection,
+            });
+          }
+
+          return yield* orchestrationEngine.dispatch(enriched.value.command);
+        }).pipe(
+          Effect.mapError((cause) =>
+            toDispatchCommandError(cause, "Failed to dispatch orchestration command"),
+          ),
+        );
+
       const dispatchNormalizedCommand = (
         normalizedCommand: OrchestrationCommand,
       ): Effect.Effect<{ readonly sequence: number }, OrchestrationDispatchCommandError> => {
         const dispatchEffect =
           normalizedCommand.type === "thread.turn.start" && normalizedCommand.bootstrap
             ? dispatchBootstrapTurnStart(normalizedCommand)
-            : orchestrationEngine
-                .dispatch(normalizedCommand)
-                .pipe(
-                  Effect.mapError((cause) =>
-                    toDispatchCommandError(cause, "Failed to dispatch orchestration command"),
-                  ),
-                );
+            : normalizedCommand.type === "thread.turn.start"
+              ? dispatchAgentRoomTurnStart(normalizedCommand)
+              : orchestrationEngine
+                  .dispatch(normalizedCommand)
+                  .pipe(
+                    Effect.mapError((cause) =>
+                      toDispatchCommandError(cause, "Failed to dispatch orchestration command"),
+                    ),
+                  );
 
         return startup
           .enqueueCommand(dispatchEffect)

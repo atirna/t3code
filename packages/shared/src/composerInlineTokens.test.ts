@@ -31,6 +31,27 @@ describe("collectComposerInlineTokens", () => {
     ]);
   });
 
+  it("collects agent routing tokens separately from file mentions", () => {
+    const text = "@cursor inspect @AGENTS.md please";
+
+    expect(collectComposerInlineTokens(text)).toEqual([
+      {
+        type: "agent",
+        value: "cursor",
+        source: "@cursor",
+        start: 0,
+        end: 7,
+      },
+      {
+        type: "mention",
+        value: "AGENTS.md",
+        source: "@AGENTS.md",
+        start: 16,
+        end: 26,
+      },
+    ]);
+  });
+
   it("does not convert incomplete trailing tokens", () => {
     expect(collectComposerInlineTokens("Use $ui")).toEqual([]);
     expect(collectComposerInlineTokens("Inspect @AGENTS.md")).toEqual([]);

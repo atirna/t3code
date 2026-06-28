@@ -34,6 +34,7 @@ import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as ProviderSessionReaper from "./provider/Services/ProviderSessionReaper.ts";
+import { bootstrapAgentRoomChannelProjects } from "./coordination/ChannelBootstrap.ts";
 import {
   formatHeadlessServeOutput,
   formatHostForUrl,
@@ -404,6 +405,13 @@ export const make = Effect.gen(function* () {
         ),
       );
     }
+
+    yield* Effect.forkScoped(
+      runStartupPhase(
+        "welcome.agent-room-channels",
+        bootstrapAgentRoomChannelProjects.pipe(Effect.provideService(Crypto.Crypto, crypto)),
+      ),
+    );
   }).pipe(
     Effect.annotateSpans({
       "server.mode": serverConfig.mode,

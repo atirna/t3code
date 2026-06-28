@@ -23,6 +23,12 @@ import {
   type EnvironmentConnectionPresentation,
 } from "@t3tools/client-runtime/connection";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
+import {
+  AGENT_HANDLES,
+  agentDescription,
+  isAgentHandle,
+} from "@t3tools/shared/agentRouting";
+import { matchesTeamAgentTriggerQuery } from "@t3tools/shared/teamAgents";
 import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
 import {
   memo,
@@ -68,6 +74,8 @@ import {
 } from "../composerFooterLayout";
 import { type ComposerPromptEditorHandle, ComposerPromptEditor } from "../ComposerPromptEditor";
 import { ProviderModelPicker } from "./ProviderModelPicker";
+import { TeamAgentPicker } from "./TeamAgentPicker";
+import type { OnboardTeamAgentInput } from "../../agentRoomTeamClient";
 import { type ComposerCommandItem, ComposerCommandMenu } from "./ComposerCommandMenu";
 import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions";
 import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
@@ -444,6 +452,7 @@ export interface ChatComposerProps {
 
   // Session phase
   phase: SessionPhase;
+  isTurnRunning?: boolean;
   isConnecting: boolean;
   isSendBusy: boolean;
   isPreparingWorktree: boolean;
@@ -484,6 +493,11 @@ export interface ChatComposerProps {
   // Provider / model
   lockedProvider: ProviderDriverKind | null;
   providerStatuses: ServerProvider[];
+  teamAgents?: ReadonlyArray<import("@t3tools/shared/teamAgents").TeamAgentWire>;
+  selectedTeamAgentId?: string | null;
+  isAddingTeamAgent?: boolean;
+  onTeamAgentSelect?: (agentId: string) => void;
+  onTeamAgentAdd?: (input: OnboardTeamAgentInput) => void | Promise<void>;
   activeProjectDefaultModelSelection: ModelSelection | null | undefined;
   activeThreadModelSelection: ModelSelection | null | undefined;
 
@@ -553,6 +567,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isServerThread: _isServerThread,
     isLocalDraftThread: _isLocalDraftThread,
     phase,
+    isTurnRunning: isTurnRunningProp,
     isConnecting,
     isSendBusy,
     isPreparingWorktree,
@@ -576,6 +591,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     interactionMode,
     lockedProvider,
     providerStatuses,
+    teamAgents = [],
+    selectedTeamAgentId = null,
+    isAddingTeamAgent = false,
+    onTeamAgentSelect,
+    onTeamAgentAdd,
     activeProjectDefaultModelSelection,
     activeThreadModelSelection,
     activeThreadActivities,
@@ -608,6 +628,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     setThreadError,
     onExpandImage,
   } = props;
+
+  const isTurnRunning = isTurnRunningProp ?? phase === "running";
 
   // ------------------------------------------------------------------
   // Store subscriptions (prompt / images / terminal contexts)
@@ -880,6 +902,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const [isComposerFooterCompact, setIsComposerFooterCompact] = useState(false);
   const [isComposerPrimaryActionsCompact, setIsComposerPrimaryActionsCompact] = useState(false);
   const [isComposerModelPickerOpen, setIsComposerModelPickerOpen] = useState(false);
+  const [isTeamAgentPickerOpen, setIsTeamAgentPickerOpen] = useState(false);
   const [isComposerFocused, setIsComposerFocused] = useState(false);
   const isMobileViewport = useMediaQuery("max-sm");
   const isComposerCollapsedMobile = isMobileViewport && !isComposerFocused;
@@ -936,17 +959,65 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     query: isPathTrigger ? pathTriggerQuery : null,
   });
 
+  const teamAgentMenuItems = useMemo(() => {
+    const query = composerTrigger?.kind === "agent" ? composerTrigger.query.trim().toLowerCase() : "";
+    return teamAgents
+      .filter(
+        (agent) =>
+          !query ||
+          agent.id.startsWith(query) ||
+          agent.displayName.toLowerCase().startsWith(query),
+      )
+      .map((agent) => ({
+        id: `team-agent:${agent.id}`,
+        type: "agent" as const,
+        handle: agent.id,
+        label: `@${agent.id}`,
+        description: `${agent.displayName} · ${agent.role} · ${agent.model}`,
+      }));
+  }, [composerTrigger, teamAgents]);
+
   const composerMenuItems = useMemo<ComposerCommandItem[]>(() => {
     if (!composerTrigger) return [];
+    if (composerTrigger.kind === "agent") {
+      const query = composerTrigger.query.trim().toLowerCase();
+      if (teamAgents.length > 0) {
+        const teamItems = teamAgentMenuItems;
+        if (teamItems.length > 0 || matchesTeamAgentTriggerQuery(query, teamAgents)) {
+          return teamItems;
+        }
+      }
+      return AGENT_HANDLES.filter((handle) => !query || handle.startsWith(query)).map((handle) => ({
+        id: `agent:${handle}`,
+        type: "agent" as const,
+        handle,
+        label: `@${handle}`,
+        description: agentDescription(handle),
+      }));
+    }
     if (composerTrigger.kind === "path") {
-      return workspaceEntries.entries.map((entry) => ({
+      const pathItems = workspaceEntries.entries.map((entry) => ({
         id: `path:${entry.kind}:${entry.path}`,
-        type: "path",
+        type: "path" as const,
         path: entry.path,
         pathKind: entry.kind,
         label: basenameOfPath(entry.path),
         description: entry.path.slice(0, Math.max(0, entry.path.lastIndexOf("/"))),
       }));
+      if (!composerTrigger.query.trim()) {
+        const agentItems =
+          teamAgents.length > 0
+            ? teamAgentMenuItems
+            : AGENT_HANDLES.map((handle) => ({
+                id: `agent:${handle}`,
+                type: "agent" as const,
+                handle,
+                label: `@${handle}`,
+                description: agentDescription(handle),
+              }));
+        return [...agentItems, ...pathItems];
+      }
+      return pathItems;
     }
     if (composerTrigger.kind === "slash-command") {
       const builtInSlashCommandItems = [
@@ -1050,7 +1121,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (activePendingProgress) {
       return `pending:${activePendingProgress.questionIndex}:${activePendingProgress.isLastQuestion}:${activePendingIsResponding}`;
     }
-    if (phase === "running") {
+    if (isTurnRunning) {
       return "running";
     }
     if (showPlanFollowUpPrompt) {
@@ -1135,7 +1206,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     [activePendingIsResponding, activePendingProgress, activePendingResolvedAnswers],
   );
   const collapsedComposerPrimaryActionDisabled =
-    phase === "running" || isSendBusy || isConnecting || !composerSendState.hasSendableContent;
+    isTurnRunning || isSendBusy || isConnecting || !composerSendState.hasSendableContent;
   const collapsedComposerPrimaryActionLabel = "Send message";
   const showMobilePendingAnswerActions =
     isMobileViewport && !isComposerCollapsedMobile && pendingPrimaryAction !== null;
@@ -1572,6 +1643,24 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }
         return;
       }
+      if (item.type === "agent" && isAgentHandle(item.handle)) {
+        const replacement = `@${item.handle} `;
+        const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
+          snapshot.value,
+          trigger.rangeEnd,
+          replacement,
+        );
+        const applied = applyPromptReplacement(
+          trigger.rangeStart,
+          replacementRangeEnd,
+          replacement,
+          { expectedText: snapshot.value.slice(trigger.rangeStart, replacementRangeEnd) },
+        );
+        if (applied) {
+          setComposerHighlightedItemId(null);
+        }
+        return;
+      }
       if (item.type === "slash-command") {
         if (item.command === "model") {
           const applied = applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "", {
@@ -1673,7 +1762,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   const shouldBlurMobileComposerOnSubmit = useCallback(() => {
     if (!isMobileViewport) return false;
-    if (isSendBusy || isConnecting || phase === "running") return false;
+    if (isSendBusy || isConnecting || isTurnRunning) return false;
     if (activePendingProgress) {
       return activePendingProgress.isLastQuestion && Boolean(activePendingResolvedAnswers);
     }
@@ -2493,6 +2582,24 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   onInstanceModelChange={onProviderModelSelect}
                 />
 
+                {onTeamAgentSelect && onTeamAgentAdd ? (
+                  <>
+                    <Separator orientation="vertical" className="mx-0.5 hidden h-4 sm:block" />
+                    <TeamAgentPicker
+                      compact={isComposerFooterCompact}
+                      teamAgents={teamAgents}
+                      selectedAgentId={selectedTeamAgentId}
+                      instanceEntries={providerInstanceEntries}
+                      modelOptionsByInstance={modelOptionsByInstance}
+                      open={isTeamAgentPickerOpen}
+                      isAdding={isAddingTeamAgent}
+                      onOpenChange={setIsTeamAgentPickerOpen}
+                      onSelect={onTeamAgentSelect}
+                      onAdd={onTeamAgentAdd}
+                    />
+                  </>
+                ) : null}
+
                 {isComposerFooterCompact ? (
                   <CompactComposerControlsMenu
                     activePlan={showPlanSidebarToggle}
@@ -2542,7 +2649,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   activeContextWindow={activeContextWindow}
                   activeThreadProviderDisplayName={activeThreadProviderDisplayName}
                   pendingAction={pendingPrimaryAction}
-                  isRunning={phase === "running"}
+                  isRunning={isTurnRunning}
                   showPlanFollowUpPrompt={pendingUserInputs.length === 0 && showPlanFollowUpPrompt}
                   promptHasText={prompt.trim().length > 0}
                   isSendBusy={isSendBusy}

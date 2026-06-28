@@ -1,7 +1,12 @@
 import { splitPromptIntoComposerSegments } from "./composer-editor-mentions";
 import { INLINE_TERMINAL_CONTEXT_PLACEHOLDER } from "./lib/terminalContext";
 
-export type ComposerTriggerKind = "path" | "slash-command" | "skill";
+import {
+  isPathLikeTriggerQuery,
+  matchesAgentTriggerQuery,
+} from "@t3tools/shared/agentRouting";
+
+export type ComposerTriggerKind = "path" | "slash-command" | "skill" | "agent";
 export type ComposerSlashCommand = "model" | "plan" | "default";
 
 export interface ComposerTrigger {
@@ -15,6 +20,7 @@ const isInlineTokenSegment = (
   segment:
     | { type: "text"; text: string }
     | { type: "mention" }
+    | { type: "agent" }
     | { type: "skill" }
     | { type: "terminal-context" },
 ): boolean => segment.type !== "text";
@@ -62,6 +68,15 @@ export function expandCollapsedComposerCursor(text: string, cursorInput: number)
       expandedCursor += expandedLength;
       continue;
     }
+    if (segment.type === "agent") {
+      const expandedLength = segment.source.length;
+      if (remaining <= 1) {
+        return expandedCursor + (remaining === 0 ? 0 : expandedLength);
+      }
+      remaining -= 1;
+      expandedCursor += expandedLength;
+      continue;
+    }
     if (segment.type === "skill") {
       const expandedLength = segment.name.length + 1;
       if (remaining <= 1) {
@@ -95,6 +110,7 @@ function collapsedSegmentLength(
   segment:
     | { type: "text"; text: string }
     | { type: "mention" }
+    | { type: "agent" }
     | { type: "skill" }
     | { type: "terminal-context" },
 ): number {
@@ -108,6 +124,7 @@ function clampCollapsedComposerCursorForSegments(
   segments: ReadonlyArray<
     | { type: "text"; text: string }
     | { type: "mention" }
+    | { type: "agent" }
     | { type: "skill" }
     | { type: "terminal-context" }
   >,
@@ -142,6 +159,18 @@ export function collapseExpandedComposerCursor(text: string, cursorInput: number
 
   for (const segment of segments) {
     if (segment.type === "mention") {
+      const expandedLength = segment.source.length;
+      if (remaining === 0) {
+        return collapsedCursor;
+      }
+      if (remaining <= expandedLength) {
+        return collapsedCursor + 1;
+      }
+      remaining -= expandedLength;
+      collapsedCursor += 1;
+      continue;
+    }
+    if (segment.type === "agent") {
       const expandedLength = segment.source.length;
       if (remaining === 0) {
         return collapsedCursor;
@@ -247,9 +276,19 @@ export function detectComposerTrigger(text: string, cursorInput: number): Compos
     return null;
   }
 
+  const query = token.slice(1);
+  if (!isPathLikeTriggerQuery(query) && matchesAgentTriggerQuery(query)) {
+    return {
+      kind: "agent",
+      query,
+      rangeStart: tokenStart,
+      rangeEnd: cursor,
+    };
+  }
+
   return {
     kind: "path",
-    query: token.slice(1),
+    query,
     rangeStart: tokenStart,
     rangeEnd: cursor,
   };

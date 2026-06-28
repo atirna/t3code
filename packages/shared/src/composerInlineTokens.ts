@@ -7,6 +7,13 @@ export type ComposerInlineToken =
       readonly end: number;
     }
   | {
+      readonly type: "agent";
+      readonly value: string;
+      readonly source: string;
+      readonly start: number;
+      readonly end: number;
+    }
+  | {
       readonly type: "skill";
       readonly value: string;
       readonly source: string;
@@ -16,15 +23,62 @@ export type ComposerInlineToken =
 
 export interface CollectComposerInlineTokensOptions {
   readonly preserveTrailingFrom?: ReadonlyArray<ComposerInlineToken>;
+  readonly teamAgentHandles?: ReadonlyArray<string>;
 }
 
+import { isAgentHandle } from "./agentRouting.ts";
+import { buildTeamAgentMentionRegex } from "./teamAgents.ts";
+
 const SKILL_TOKEN_REGEX = /(^|\s)\$([a-zA-Z][a-zA-Z0-9:_-]*)(?=\s)/g;
+const LEGACY_AGENT_TOKEN_REGEX = /(^|\s)@(cursor|claude|codex)(?=\s|$)/gi;
 const MENTION_TOKEN_REGEX = /(^|\s)@(?:"((?:\\.|[^"\\])*)"|([^\s@"]+))(?=\s)/g;
 const FILE_LINK_TOKEN_REGEX = /(^|\s)\[((?:\\.|[^\]\\])*)\]\(([^)\s]+)\)(?=\s)/g;
 const URI_SCHEME_REGEX = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 const WINDOWS_DRIVE_PATH_REGEX = /^[A-Za-z]:[\\/]/;
 
-function collectMentionTokens(text: string): ComposerInlineToken[] {
+function collectAgentTokens(
+  text: string,
+  teamAgentHandles: ReadonlyArray<string> = [],
+): ComposerInlineToken[] {
+  const matches: ComposerInlineToken[] = [];
+  const known = new Set([
+    "cursor",
+    "claude",
+    "codex",
+    ...teamAgentHandles.map((handle) => handle.toLowerCase()),
+  ]);
+  const seen = new Set<string>();
+
+  const collectFromPattern = (pattern: RegExp) => {
+    for (const match of text.matchAll(pattern)) {
+      const fullMatch = match[0];
+      const prefix = match[1] ?? "";
+      const value = (match[2] ?? "").toLowerCase();
+      if (!value || !known.has(value) || seen.has(value)) continue;
+      seen.add(value);
+      const start = (match.index ?? 0) + prefix.length;
+      const end = start + fullMatch.length - prefix.length;
+      matches.push({
+        type: "agent",
+        value,
+        source: text.slice(start, end),
+        start,
+        end,
+      });
+    }
+  };
+
+  collectFromPattern(LEGACY_AGENT_TOKEN_REGEX);
+  const teamPattern = buildTeamAgentMentionRegex(teamAgentHandles);
+  if (teamPattern) collectFromPattern(teamPattern);
+  return matches;
+}
+
+function collectMentionTokens(
+  text: string,
+  agentRanges: ReadonlyArray<{ start: number; end: number }>,
+  teamAgentHandles: ReadonlyArray<string> = [],
+): ComposerInlineToken[] {
   const matches: ComposerInlineToken[] = [];
 
   for (const match of text.matchAll(FILE_LINK_TOKEN_REGEX)) {
@@ -60,11 +114,15 @@ function collectMentionTokens(text: string): ComposerInlineToken[] {
     const prefix = match[1] ?? "";
     const quotedPath = match[2];
     const path = quotedPath !== undefined ? quotedPath.replace(/\\(.)/g, "$1") : (match[3] ?? "");
-    if (!path) {
+    const slug = path.toLowerCase();
+    if (!path || isAgentHandle(slug) || teamAgentHandles.includes(slug)) {
       continue;
     }
     const start = (match.index ?? 0) + prefix.length;
     const end = start + fullMatch.length - prefix.length;
+    if (agentRanges.some((range) => range.start <= start && end <= range.end)) {
+      continue;
+    }
     matches.push({
       type: "mention",
       value: path,
@@ -81,7 +139,9 @@ export function collectComposerInlineTokens(
   text: string,
   options: CollectComposerInlineTokensOptions = {},
 ): ReadonlyArray<ComposerInlineToken> {
-  const matches = collectMentionTokens(text);
+  const agentMatches = collectAgentTokens(text, options.teamAgentHandles ?? []);
+  const agentRanges = agentMatches.map((match) => ({ start: match.start, end: match.end }));
+  const matches = [...agentMatches, ...collectMentionTokens(text, agentRanges, options.teamAgentHandles ?? [])];
 
   for (const match of text.matchAll(SKILL_TOKEN_REGEX)) {
     const fullMatch = match[0];

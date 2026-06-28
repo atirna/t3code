@@ -46,6 +46,13 @@ export type ComposerCommandItem =
     }
   | {
       id: string;
+      type: "agent";
+      handle: string;
+      label: string;
+      description: string;
+    }
+  | {
+      id: string;
       type: "skill";
       provider: ProviderDriverKind;
       skill: ServerProviderSkill;
@@ -85,6 +92,9 @@ function groupCommandItems(
 ): ComposerCommandGroup[] {
   if (triggerKind === "skill") {
     return items.length > 0 ? [{ id: "skills", label: "Skills", items }] : [];
+  }
+  if (triggerKind === "agent") {
+    return items.length > 0 ? [{ id: "agents", label: "Agents", items }] : [];
   }
   if (triggerKind !== "slash-command" || !groupSlashCommandSections) {
     return [{ id: "default", label: null, items }];
@@ -182,6 +192,15 @@ export const ComposerCommandMenu = memo(function ComposerCommandMenu(props: {
                       "No skills found. Try / to browse provider commands.")}
                 </p>
               </CommandGroup>
+            ) : props.triggerKind === "agent" ? (
+              <CommandGroup>
+                <CommandGroupLabel className="px-0 pt-0 pb-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-muted-foreground/55">
+                  Agents
+                </CommandGroupLabel>
+                <p className="text-muted-foreground/70 text-xs">
+                  {props.emptyStateText ?? "No matching agents. Try @cursor, @claude, or @codex."}
+                </p>
+              </CommandGroup>
             ) : (
               <p className="text-muted-foreground/70 text-xs">
                 {props.isLoading
@@ -233,6 +252,9 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
           kind={props.item.pathKind}
           theme={props.resolvedTheme}
         />
+      ) : null}
+      {props.item.type === "agent" ? (
+        <BotIcon className="size-4 shrink-0 text-sky-600/85 dark:text-sky-300/85" />
       ) : null}
       {props.item.type === "slash-command" ? (
         <BotIcon className="size-4 shrink-0 text-muted-foreground/80" />

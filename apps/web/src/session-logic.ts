@@ -289,7 +289,31 @@ export function formatElapsed(startIso: string, endIso: string | undefined): str
 }
 
 type LatestTurnTiming = Pick<OrchestrationLatestTurn, "turnId" | "startedAt" | "completedAt">;
+type LatestTurnActivity = Pick<OrchestrationLatestTurn, "turnId" | "state">;
 type SessionActivityState = Pick<NonNullable<Thread["session"]>, "status" | "activeTurnId">;
+
+const settledLatestTurnStates = new Set<OrchestrationLatestTurn["state"]>([
+  "completed",
+  "interrupted",
+  "error",
+]);
+
+export function isSessionActivelyRunning(
+  latestTurn: LatestTurnActivity | null,
+  session: SessionActivityState | null,
+): boolean {
+  if (!session) return false;
+  if (session.status !== "running" && session.status !== "starting") return false;
+  if (
+    latestTurn &&
+    session.activeTurnId !== null &&
+    latestTurn.turnId === session.activeTurnId &&
+    settledLatestTurnStates.has(latestTurn.state)
+  ) {
+    return false;
+  }
+  return true;
+}
 
 export function isLatestTurnSettled(
   latestTurn: LatestTurnTiming | null,

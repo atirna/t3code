@@ -12,6 +12,18 @@ import {
 import { INLINE_TERMINAL_CONTEXT_PLACEHOLDER } from "./lib/terminalContext";
 
 describe("detectComposerTrigger", () => {
+  it("detects @agent trigger at cursor", () => {
+    const text = "Please route @cur";
+    const trigger = detectComposerTrigger(text, text.length);
+
+    expect(trigger).toEqual({
+      kind: "agent",
+      query: "cur",
+      rangeStart: "Please route ".length,
+      rangeEnd: text.length,
+    });
+  });
+
   it("detects @path trigger at cursor", () => {
     const text = "Please check @src/com";
     const trigger = detectComposerTrigger(text, text.length);

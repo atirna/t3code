@@ -36,6 +36,26 @@ import {
   createModelSelection,
   resolvePromptInjectedEffort,
 } from "@t3tools/shared/model";
+import {
+  agentDisplayLabel,
+  defaultModelForAgent,
+  MULTI_AGENT_THREAD_ROUTING,
+  resolveModelSelectionForAgentRoute,
+} from "@t3tools/shared/agentRouting";
+import {
+  modelSelectionForTeamAgentWire,
+  resolveRoutedTeamOrLegacyAgent,
+  stripTeamAgentFromPrompt,
+} from "@t3tools/shared/teamAgents";
+import { useAgentRoomTeam } from "../useAgentRoomTeam.ts";
+import {
+  buildTeamRegistryWithAgent,
+  parseTeamRegistryContents,
+  serializeTeamRegistry,
+  slugifyAgentId,
+  TEAM_REGISTRY_RELATIVE_PATH,
+} from "../agentRoomTeamClient.ts";
+import type { OnboardTeamAgentInput } from "../agentRoomTeamClient.ts";
 import { CHAT_LIST_ANCHOR_OFFSET } from "@t3tools/shared/chatList";
 import { projectScriptCwd, projectScriptRuntimeEnv } from "@t3tools/shared/projectScripts";
 import { truncate } from "@t3tools/shared/String";
@@ -83,6 +103,7 @@ import {
   deriveWorkLogEntries,
   hasActionableProposedPlan,
   isLatestTurnSettled,
+  isSessionActivelyRunning,
 } from "../session-logic";
 import { type LegendListRef } from "@legendapp/list/react";
 import {
@@ -151,6 +172,7 @@ import { newDraftId, newMessageId, newThreadId } from "~/lib/utils";
 import { getProviderModelCapabilities, resolveSelectableProvider } from "../providerModels";
 import { useEnvironmentSettings } from "../hooks/useSettings";
 import { resolveAppModelSelectionForInstance } from "../modelSelection";
+import { resolveEnabledInstanceForAgent } from "../providerInstances";
 import { getTerminalFocusOwner } from "../lib/terminalFocus";
 import { resolveNewDraftStartFromOrigin } from "../lib/chatThreadActions";
 import {
@@ -1375,10 +1397,26 @@ function ChatViewContent(props: ChatViewProps) {
     });
   }, [activeThreadKey, existingOpenTerminalThreadKeys, terminalUiState.terminalOpen]);
   const latestTurnSettled = isLatestTurnSettled(activeLatestTurn, activeThread?.session ?? null);
+  const isTurnRunning = isSessionActivelyRunning(
+    activeLatestTurn,
+    activeThread?.session ?? null,
+  );
   const activeProjectRef = activeThread
     ? scopeProjectRef(activeThread.environmentId, activeThread.projectId)
     : null;
   const activeProject = useProject(activeProjectRef);
+  const {
+    teamAgents,
+    registryContents: teamRegistryContents,
+    refresh: refreshTeamAgents,
+  } = useAgentRoomTeam(activeProject?.environmentId, activeProject?.workspaceRoot);
+  const writeProjectFile = useAtomCommand(projectEnvironment.writeFile, { reportFailure: false });
+  const [selectedTeamAgentId, setSelectedTeamAgentId] = useState<string | null>(null);
+  const [isAddingTeamAgent, setIsAddingTeamAgent] = useState(false);
+
+  useEffect(() => {
+    setSelectedTeamAgentId(null);
+  }, [activeThread?.id]);
   const activeEnvironmentShell = useEnvironmentQuery(
     activeThread ? environmentShell.stateAtom(activeThread.environmentId) : null,
   );
@@ -1621,11 +1659,13 @@ function ChatViewContent(props: ChatViewProps) {
     activeThread?.modelSelection.instanceId ??
     activeProject?.defaultModelSelection?.instanceId ??
     null;
-  const lockedProvider = deriveLockedProvider({
-    thread: activeThread,
-    selectedProvider: selectedProviderByThreadId,
-    threadProvider,
-  });
+  const lockedProvider = MULTI_AGENT_THREAD_ROUTING
+    ? null
+    : deriveLockedProvider({
+        thread: activeThread,
+        selectedProvider: selectedProviderByThreadId,
+        threadProvider,
+      });
   // Once a thread selects an environment, never substitute the primary
   // environment's config while the selected environment is still loading.
   const serverConfig = activeThread
@@ -1810,7 +1850,8 @@ function ChatViewContent(props: ChatViewProps) {
     activePendingUserInput: activePendingUserInput?.requestId ?? null,
     threadError,
   });
-  const isWorking = phase === "running" || isSendBusy || isConnecting || isRevertingCheckpoint;
+  const isWorking =
+    isTurnRunning || isSendBusy || isConnecting || isRevertingCheckpoint;
   const activeWorkStartedAt = deriveActiveWorkStartedAt(
     activeLatestTurn,
     activeThread?.session ?? null,
@@ -3759,31 +3800,90 @@ function ChatViewContent(props: ChatViewProps) {
     sendInFlightRef.current = true;
     beginLocalDispatch({ preparingWorktree: Boolean(baseBranchForWorktree) });
 
+    const teamAgentFromPrompt = resolveRoutedTeamOrLegacyAgent(promptForSend, teamAgents);
+    const teamAgent =
+      teamAgentFromPrompt ??
+      (selectedTeamAgentId
+        ? (teamAgents.find((agent) => agent.id === selectedTeamAgentId) ?? null)
+        : null);
+    let modelSelectionForTurn = ctxSelectedModelSelection;
+    let promptForModel = promptForSend;
+    if (teamAgent) {
+      modelSelectionForTurn = modelSelectionForTeamAgentWire(teamAgent);
+      if (teamAgentFromPrompt) {
+        promptForModel = stripTeamAgentFromPrompt(promptForSend, teamAgents) || promptForSend;
+      } else if (selectedTeamAgentId && teamAgent.id === selectedTeamAgentId) {
+        const trimmedPrompt = promptForSend.trim();
+        promptForModel = trimmedPrompt ? `@${teamAgent.id} ${trimmedPrompt}` : `@${teamAgent.id}`;
+      } else {
+        promptForModel = stripTeamAgentFromPrompt(promptForSend, teamAgents) || promptForSend;
+      }
+    } else {
+      const agentRoute = resolveModelSelectionForAgentRoute(
+        promptForSend,
+        ctxSelectedModelSelection,
+        {
+          resolveInstanceId: (handle) =>
+            resolveEnabledInstanceForAgent(providerStatuses, settings, handle)?.instanceId ?? null,
+          resolveModel: (handle, instanceId) =>
+            resolveAppModelSelectionForInstance(
+              instanceId,
+              settings,
+              providerStatuses,
+              defaultModelForAgent(handle),
+            ),
+        },
+      );
+      if (agentRoute.providerDisabled && agentRoute.agentHandle) {
+        sendInFlightRef.current = false;
+        resetLocalDispatch();
+        setThreadError(
+          threadIdForSend,
+          `@${agentRoute.agentHandle} is disabled. Enable ${agentDisplayLabel(agentRoute.agentHandle)} in Settings → Providers.`,
+        );
+        return;
+      }
+      modelSelectionForTurn = agentRoute.modelSelection;
+      promptForModel = agentRoute.strippedPrompt;
+    }
+
     const composerImagesSnapshot = [...composerImages];
     const composerTerminalContextsSnapshot = [...sendableComposerTerminalContexts];
     const composerElementContextsSnapshot = [...composerElementContexts];
     const composerPreviewAnnotationsSnapshot = [...composerPreviewAnnotations];
     const composerReviewCommentsSnapshot: ReviewCommentContext[] = [...composerReviewComments];
-    const messageTextWithContexts = appendElementContextsToPrompt(
-      appendTerminalContextsToPrompt(promptForSend, composerTerminalContextsSnapshot),
-      composerElementContextsSnapshot,
-    );
-    const messageTextWithPreviewAnnotations = composerPreviewAnnotationsSnapshot.reduce(
-      (text, annotation) => appendPreviewAnnotationPrompt(text, annotation),
-      messageTextWithContexts,
-    );
-    const messageTextForSend = appendReviewCommentsToPrompt(
-      messageTextWithPreviewAnnotations,
-      composerReviewCommentsSnapshot,
-    );
+    const buildComposerMessageText = (prompt: string) => {
+      const messageTextWithContexts = appendElementContextsToPrompt(
+        appendTerminalContextsToPrompt(prompt, composerTerminalContextsSnapshot),
+        composerElementContextsSnapshot,
+      );
+      const messageTextWithPreviewAnnotations = composerPreviewAnnotationsSnapshot.reduce(
+        (text, annotation) => appendPreviewAnnotationPrompt(text, annotation),
+        messageTextWithContexts,
+      );
+      return appendReviewCommentsToPrompt(
+        messageTextWithPreviewAnnotations,
+        composerReviewCommentsSnapshot,
+      );
+    };
+
+    const messageTextForSend = buildComposerMessageText(promptForSend);
+    const messageTextForModel = buildComposerMessageText(promptForModel);
     const messageIdForSend = newMessageId();
     const messageCreatedAt = new Date().toISOString();
-    const outgoingMessageText = formatOutgoingPrompt({
+    const displayMessageText = formatOutgoingPrompt({
       provider: ctxSelectedProvider,
       model: ctxSelectedModel,
       models: ctxSelectedProviderModels,
       effort: ctxSelectedPromptEffort,
       text: messageTextForSend || IMAGE_ONLY_BOOTSTRAP_PROMPT,
+    });
+    const outgoingMessageText = formatOutgoingPrompt({
+      provider: ctxSelectedProvider,
+      model: modelSelectionForTurn.model,
+      models: ctxSelectedProviderModels,
+      effort: ctxSelectedPromptEffort,
+      text: messageTextForModel || IMAGE_ONLY_BOOTSTRAP_PROMPT,
     });
     const turnAttachmentsPromise = Promise.all(
       composerImagesSnapshot.map(async (image) => ({
@@ -3817,7 +3917,7 @@ function ChatViewContent(props: ChatViewProps) {
       {
         id: messageIdForSend,
         role: "user",
-        text: outgoingMessageText,
+        text: displayMessageText,
         ...(optimisticAttachments.length > 0 ? { attachments: optimisticAttachments } : {}),
         turnId: null,
         createdAt: messageCreatedAt,
@@ -3864,9 +3964,9 @@ function ChatViewContent(props: ChatViewProps) {
     }
     const title = truncate(titleSeed);
     const threadCreateModelSelection = createModelSelection(
-      ctxSelectedModelSelection.instanceId,
-      ctxSelectedModel || activeProject.defaultModelSelection?.model || DEFAULT_MODEL,
-      ctxSelectedModelSelection.options,
+      modelSelectionForTurn.instanceId,
+      modelSelectionForTurn.model || activeProject.defaultModelSelection?.model || DEFAULT_MODEL,
+      modelSelectionForTurn.options,
     );
 
     let failure: AtomCommandResult<unknown, unknown> | null = null;
@@ -3888,7 +3988,7 @@ function ChatViewContent(props: ChatViewProps) {
       const settingsResult = await persistThreadSettingsForNextTurn({
         threadId: threadIdForSend,
         createdAt: messageCreatedAt,
-        ...(ctxSelectedModel ? { modelSelection: ctxSelectedModelSelection } : {}),
+        ...(ctxSelectedModel ? { modelSelection: modelSelectionForTurn } : {}),
         runtimeMode,
         interactionMode,
       });
@@ -3945,7 +4045,7 @@ function ChatViewContent(props: ChatViewProps) {
             text: outgoingMessageText,
             attachments: turnAttachmentsResult.value,
           },
-          modelSelection: ctxSelectedModelSelection,
+          modelSelection: modelSelectionForTurn,
           titleSeed: title,
           runtimeMode,
           interactionMode,
@@ -4012,6 +4112,7 @@ function ChatViewContent(props: ChatViewProps) {
 
   const onInterrupt = async () => {
     if (!activeThread) return;
+    resetLocalDispatch();
     const result = await interruptThreadTurn({
       environmentId,
       input: buildThreadTurnInterruptInput(activeThread),
@@ -4426,7 +4527,7 @@ function ChatViewContent(props: ChatViewProps) {
             text: outgoingImplementationPrompt,
             attachments: [],
           },
-          modelSelection: ctxSelectedModelSelection,
+          modelSelection: nextThreadModelSelection,
           titleSeed: nextThreadTitle,
           runtimeMode,
           interactionMode: "default",
@@ -4604,6 +4705,85 @@ function ChatViewContent(props: ChatViewProps) {
       settings,
     ],
   );
+
+  const onTeamAgentSelect = useCallback(
+    (agentId: string) => {
+      setSelectedTeamAgentId(agentId);
+      const agent = teamAgents.find((entry) => entry.id === agentId);
+      if (agent) {
+        onProviderModelSelect(
+          ProviderInstanceId.make(String(agent.providerInstanceId)),
+          agent.model,
+        );
+      }
+    },
+    [onProviderModelSelect, teamAgents],
+  );
+
+  const onTeamAgentAdd = useCallback(
+    async (input: OnboardTeamAgentInput) => {
+      if (!activeProject?.environmentId || !activeProject.workspaceRoot) {
+        toastManager.add({
+          type: "warning",
+          title: "Select a project workspace first",
+        });
+        return;
+      }
+
+      setIsAddingTeamAgent(true);
+      try {
+        const existing = parseTeamRegistryContents(teamRegistryContents);
+        const next = buildTeamRegistryWithAgent(existing, input);
+        const newId = slugifyAgentId(input.id || input.displayName);
+        const result = await writeProjectFile({
+          environmentId: activeProject.environmentId,
+          input: {
+            cwd: activeProject.workspaceRoot,
+            relativePath: TEAM_REGISTRY_RELATIVE_PATH,
+            contents: serializeTeamRegistry(next),
+          },
+        });
+        if (result._tag === "Failure") {
+          if (!isAtomCommandInterrupted(result)) {
+            const error = squashAtomCommandFailure(result);
+            toastManager.add(
+              stackedThreadToast({
+                type: "error",
+                title: "Failed to add teammate",
+                description: error instanceof Error ? error.message : String(error),
+              }),
+            );
+          }
+          return;
+        }
+        refreshTeamAgents();
+        setSelectedTeamAgentId(newId);
+        onProviderModelSelect(input.providerInstanceId, input.model);
+        toastManager.add({
+          type: "success",
+          title: `Added @${newId}`,
+          description: input.displayName.trim() || newId,
+        });
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: "Failed to add teammate",
+          description: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        setIsAddingTeamAgent(false);
+      }
+    },
+    [
+      activeProject?.environmentId,
+      activeProject?.workspaceRoot,
+      onProviderModelSelect,
+      refreshTeamAgents,
+      teamRegistryContents,
+      writeProjectFile,
+    ],
+  );
+
   const onEnvModeChange = useCallback(
     (mode: DraftThreadEnvMode) => {
       if (canOverrideServerThreadEnvMode) {
@@ -4919,6 +5099,7 @@ function ChatViewContent(props: ChatViewProps) {
                       isServerThread={isServerThread}
                       isLocalDraftThread={isLocalDraftThread}
                       phase={phase}
+                      isTurnRunning={isTurnRunning}
                       isConnecting={isConnecting}
                       isSendBusy={isSendBusy}
                       isPreparingWorktree={isPreparingWorktree}
@@ -4942,6 +5123,7 @@ function ChatViewContent(props: ChatViewProps) {
                       interactionMode={interactionMode}
                       lockedProvider={lockedProvider}
                       providerStatuses={providerStatuses as ServerProvider[]}
+                      teamAgents={teamAgents}
                       activeProjectDefaultModelSelection={activeProject?.defaultModelSelection}
                       activeThreadModelSelection={activeThread?.modelSelection}
                       activeThreadActivities={activeThread?.activities}
@@ -4968,6 +5150,10 @@ function ChatViewContent(props: ChatViewProps) {
                       }
                       onProviderModelSelect={onProviderModelSelect}
                       getModelDisabledReason={getModelDisabledReason}
+                      selectedTeamAgentId={selectedTeamAgentId}
+                      isAddingTeamAgent={isAddingTeamAgent}
+                      onTeamAgentSelect={onTeamAgentSelect}
+                      onTeamAgentAdd={onTeamAgentAdd}
                       toggleInteractionMode={toggleInteractionMode}
                       handleRuntimeModeChange={handleRuntimeModeChange}
                       handleInteractionModeChange={handleInteractionModeChange}

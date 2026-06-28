@@ -38,6 +38,17 @@ import {
   type ProviderRuntimeIngestionShape,
 } from "../Services/ProviderRuntimeIngestion.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import * as ServerConfig from "../../config.ts";
+import { writeTurnArtifactOnComplete, ArtifactStore } from "@t3tools/agent-room";
+import {
+  isAgentRoomEnabledSync,
+  resolveAgentRoomConfigPathsSync,
+} from "../../coordination/pathsSync.ts";
+import {
+  extractAssistantTextForTurn,
+  syncAgentTurnCompleteToConversationLog,
+} from "../../coordination/ConversationSync.ts";
+import { dispatchNextPendingWakeForThread } from "../../coordination/ConversationWake.ts";
 
 const providerTurnKey = (threadId: ThreadId, turnId: TurnId) => `${threadId}:${turnId}`;
 
@@ -634,6 +645,7 @@ const make = Effect.gen(function* () {
   const providerService = yield* ProviderService;
   const projectionTurnRepository = yield* ProjectionTurnRepository;
   const serverSettingsService = yield* ServerSettingsService;
+  const serverConfig = yield* ServerConfig.ServerConfig;
   const providerCommandId = (event: ProviderRuntimeEvent, tag: string) =>
     crypto.randomUUIDv4.pipe(
       Effect.map((uuid) => CommandId.make(`provider:${event.eventId}:${tag}:${uuid}`)),
@@ -1572,6 +1584,87 @@ const make = Effect.gen(function* () {
             turnId,
             updatedAt: now,
           });
+
+          const agentRoomPaths = resolveAgentRoomConfigPathsSync({
+            cwd: serverConfig.cwd,
+            baseDir: serverConfig.baseDir,
+          });
+          if (isAgentRoomEnabledSync(agentRoomPaths)) {
+            const projectOption = yield* projectionSnapshotQuery.getProjectShellById(
+              thread.projectId,
+            );
+            if (Option.isSome(projectOption)) {
+              loadedThreadDetail = undefined;
+              const refreshedThread = yield* getLoadedThreadDetail();
+              const refreshedMessages = refreshedThread?.messages ?? messages;
+              const assistantMessageIdsSet = new Set(assistantMessageIds);
+              const assistantText = extractAssistantTextForTurn({
+                messages: refreshedMessages,
+                turnId: String(turnId),
+                assistantMessageIds: assistantMessageIdsSet,
+              });
+              const turnFailed = normalizeRuntimeTurnState(event.payload.state) === "failed";
+              const sessionAgentId =
+                new ArtifactStore(projectOption.value.workspaceRoot).readSession(thread.id)
+                  ?.agent_handle ?? null;
+
+              yield* Effect.sync(() => {
+                syncAgentTurnCompleteToConversationLog({
+                  workspaceRoot: projectOption.value.workspaceRoot,
+                  threadId: thread.id,
+                  providerDriverKind: event.provider,
+                  turnId: String(turnId),
+                  messages: refreshedMessages,
+                  assistantMessageIds: assistantMessageIdsSet,
+                  agentsConfigPath: agentRoomPaths.agentsPath,
+                  sessionAgentId,
+                });
+                if (sessionAgentId && assistantText) {
+                  writeTurnArtifactOnComplete({
+                    workspaceRoot: projectOption.value.workspaceRoot,
+                    threadId: thread.id,
+                    turnId: String(turnId),
+                    agentId: sessionAgentId,
+                    messages: refreshedMessages,
+                    assistantText,
+                    turnFailed,
+                    branch: thread.branch,
+                    worktreePath: thread.worktreePath,
+                  });
+                }
+              }).pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("agent-room conversation sync on turn.completed failed", {
+                    threadId: thread.id,
+                    turnId: String(turnId),
+                    cause: Cause.pretty(cause),
+                  }),
+                ),
+              );
+
+              const refreshedShellOption = yield* projectionSnapshotQuery.getThreadShellById(
+                thread.id,
+              );
+              if (Option.isSome(refreshedShellOption)) {
+                yield* dispatchNextPendingWakeForThread({
+                  workspaceRoot: projectOption.value.workspaceRoot,
+                  thread: refreshedShellOption.value,
+                  project: projectOption.value,
+                  agentsConfigPath: agentRoomPaths.agentsPath,
+                  createdAt: now,
+                  crypto,
+                  orchestrationDispatch: (command) => orchestrationEngine.dispatch(command),
+                }).pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning("agent-room wake dispatch failed", {
+                      threadId: thread.id,
+                      cause: Cause.pretty(cause),
+                    }),
+                  ),
+                );
+              }
+            }
+          }
         }
       }
 

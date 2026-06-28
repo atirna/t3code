@@ -18,6 +18,7 @@ import {
   findSidebarProposedPlan,
   hasActionableProposedPlan,
   isLatestTurnSettled,
+  isSessionActivelyRunning,
   workEntryIndicatesToolFailure,
   workEntryIndicatesToolNeutralStatus,
   workEntryIndicatesToolSuccess,
@@ -1575,6 +1576,31 @@ describe("deriveWorkLogEntries context window handling", () => {
 
     expect(entries).toHaveLength(1);
     expect(entries[0]?.label).toBe("Context compacted");
+  });
+});
+
+describe("isSessionActivelyRunning", () => {
+  const runningSession = {
+    status: "running" as const,
+    activeTurnId: TurnId.make("turn-1"),
+  };
+
+  it("returns true for an active running session", () => {
+    expect(
+      isSessionActivelyRunning(
+        { turnId: TurnId.make("turn-1"), state: "running" },
+        runningSession,
+      ),
+    ).toBe(true);
+  });
+
+  it("returns false once the latest turn is marked interrupted", () => {
+    expect(
+      isSessionActivelyRunning(
+        { turnId: TurnId.make("turn-1"), state: "interrupted" },
+        runningSession,
+      ),
+    ).toBe(false);
   });
 });
 

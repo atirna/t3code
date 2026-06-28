@@ -147,6 +147,14 @@
       "types": "./src/composerInlineTokens.ts",
       "import": "./src/composerInlineTokens.ts"
     },
+    "./agentRouting": {
+      "types": "./src/agentRouting.ts",
+      "import": "./src/agentRouting.ts"
+    },
+    "./teamAgents": {
+      "types": "./src/teamAgents.ts",
+      "import": "./src/teamAgents.ts"
+    },
     "./terminalLabels": {
       "types": "./src/terminalLabels.ts",
       "import": "./src/terminalLabels.ts"

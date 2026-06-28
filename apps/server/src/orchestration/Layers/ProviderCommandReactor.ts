@@ -13,6 +13,11 @@ import {
   type TurnId,
 } from "@t3tools/contracts";
 import { isTemporaryWorktreeBranch, WORKTREE_BRANCH_PREFIX } from "@t3tools/shared/git";
+import {
+  MULTI_AGENT_THREAD_ROUTING,
+  normalizeModelSelection,
+  normalizeProviderInstanceId,
+} from "@t3tools/shared/agentRouting";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
@@ -362,7 +367,10 @@ const make = Effect.gen(function* () {
     }
 
     const desiredRuntimeMode = thread.runtimeMode;
-    const requestedModelSelection = options?.modelSelection;
+    const threadModelSelection = normalizeModelSelection(thread.modelSelection);
+    const requestedModelSelection = options?.modelSelection
+      ? normalizeModelSelection(options.modelSelection)
+      : undefined;
     const resolveActiveSession = (threadId: ThreadId) =>
       providerService
         .listSessions()
@@ -385,13 +393,16 @@ const make = Effect.gen(function* () {
         detail: `Thread '${threadId}' has an active provider session without a provider instance id.`,
       });
     }
-    const currentInstanceId =
-      activeThreadSession !== null &&
-      activeSession !== undefined &&
-      activeSession.providerInstanceId !== undefined
-        ? activeSession.providerInstanceId
-        : thread.modelSelection.instanceId;
-    const desiredModelSelection = requestedModelSelection ?? thread.modelSelection;
+    const currentInstanceId = normalizeProviderInstanceId(
+      String(
+        activeThreadSession !== null &&
+          activeSession !== undefined &&
+          activeSession.providerInstanceId !== undefined
+          ? activeSession.providerInstanceId
+          : threadModelSelection.instanceId,
+      ),
+    );
+    const desiredModelSelection = requestedModelSelection ?? threadModelSelection;
     const desiredInstanceId = desiredModelSelection.instanceId;
     const currentInfo = yield* providerService.getInstanceInfo(currentInstanceId).pipe(
       Effect.mapError(
@@ -434,37 +445,59 @@ const make = Effect.gen(function* () {
         currentModelSelection:
           activeSession?.model !== undefined
             ? {
-                ...thread.modelSelection,
+                ...threadModelSelection,
                 instanceId: currentInstanceId,
                 model: activeSession.model,
               }
-            : thread.modelSelection,
+            : threadModelSelection,
         requestedModelSelection,
       });
     }
-    if (
+    const requestedInstanceSwitch =
       thread.session !== null &&
       requestedModelSelection !== undefined &&
-      requestedModelSelection.instanceId !== currentInstanceId
-    ) {
-      if (currentInfo.driverKind !== desiredInfo.driverKind) {
-        return yield* new ProviderAdapterRequestError({
-          provider: preferredProvider,
-          method: "thread.turn.start",
-          detail: `Thread '${threadId}' is bound to driver '${currentInfo.driverKind}' and cannot switch to '${desiredInfo.driverKind}'.`,
-        });
-      }
-      if (
-        currentInfo.continuationIdentity.continuationKey !==
-        desiredInfo.continuationIdentity.continuationKey
-      ) {
-        return yield* new ProviderAdapterRequestError({
-          provider: preferredProvider,
-          method: "thread.turn.start",
-          detail: `Thread '${threadId}' cannot switch from instance '${currentInstanceId}' to '${desiredInstanceId}' because their provider resume state is incompatible.`,
-        });
+      requestedModelSelection.instanceId !== currentInstanceId;
+    const crossDriverSwitch =
+      requestedInstanceSwitch && currentInfo.driverKind !== desiredInfo.driverKind;
+    const incompatibleContinuationSwitch =
+      requestedInstanceSwitch &&
+      currentInfo.continuationIdentity.continuationKey !==
+        desiredInfo.continuationIdentity.continuationKey;
+    let forceFreshProviderSession = false;
+    if (requestedInstanceSwitch) {
+      if (crossDriverSwitch || incompatibleContinuationSwitch) {
+        if (!MULTI_AGENT_THREAD_ROUTING) {
+          if (crossDriverSwitch) {
+            return yield* new ProviderAdapterRequestError({
+              provider: preferredProvider,
+              method: "thread.turn.start",
+              detail: `Thread '${threadId}' is bound to driver '${currentInfo.driverKind}' and cannot switch to '${desiredInfo.driverKind}'.`,
+            });
+          }
+          return yield* new ProviderAdapterRequestError({
+            provider: preferredProvider,
+            method: "thread.turn.start",
+            detail: `Thread '${threadId}' cannot switch from instance '${currentInstanceId}' to '${desiredInstanceId}' because their provider resume state is incompatible.`,
+          });
+        }
+        forceFreshProviderSession = true;
+        if (activeSession !== undefined) {
+          yield* providerService.stopSession({ threadId }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("provider command reactor stopped session for agent switch", {
+                threadId,
+                currentInstanceId,
+                desiredInstanceId,
+                cause: Cause.pretty(cause),
+              }),
+            ),
+          );
+        }
       }
     }
+    const providerSession = forceFreshProviderSession
+      ? undefined
+      : activeSession;
     const project = yield* resolveProject(thread.projectId);
     const effectiveCwd = resolveThreadWorkspaceCwd({
       thread,
@@ -512,18 +545,20 @@ const make = Effect.gen(function* () {
       });
 
     const existingSessionThreadId =
-      thread.session && thread.session.status !== "stopped" && activeSession ? thread.id : null;
+      thread.session && thread.session.status !== "stopped" && providerSession
+        ? thread.id
+        : null;
     if (existingSessionThreadId) {
       const runtimeModeChanged = thread.runtimeMode !== thread.session?.runtimeMode;
-      const cwdChanged = effectiveCwd !== activeSession?.cwd;
+      const cwdChanged = effectiveCwd !== providerSession?.cwd;
       const sessionModelSwitch = (yield* providerService.getCapabilities(desiredInstanceId))
         .sessionModelSwitch;
       const modelChanged =
         requestedModelSelection !== undefined &&
-        requestedModelSelection.model !== activeSession?.model;
+        requestedModelSelection.model !== providerSession?.model;
       const instanceChanged =
         requestedModelSelection !== undefined &&
-        activeSession?.providerInstanceId !== requestedModelSelection.instanceId;
+        providerSession?.providerInstanceId !== requestedModelSelection.instanceId;
       const shouldRestartForModelChange = modelChanged && sessionModelSwitch === "unsupported";
       const previousModelSelection = threadModelSelections.get(threadId);
       const shouldRestartForModelSelectionChange =
@@ -541,20 +576,21 @@ const make = Effect.gen(function* () {
         return existingSessionThreadId;
       }
 
-      const resumeCursor = shouldRestartForModelChange
-        ? undefined
-        : (activeSession?.resumeCursor ?? undefined);
+      const resumeCursor =
+        shouldRestartForModelChange || forceFreshProviderSession
+          ? undefined
+          : (providerSession?.resumeCursor ?? undefined);
       yield* Effect.logInfo("provider command reactor restarting provider session", {
         threadId,
         existingSessionThreadId,
-        currentProvider: activeSession?.provider,
+        currentProvider: providerSession?.provider,
         currentInstanceId,
         desiredInstanceId,
         desiredProvider: desiredModelSelection.instanceId,
         currentRuntimeMode: thread.session?.runtimeMode,
         desiredRuntimeMode: thread.runtimeMode,
         runtimeModeChanged,
-        previousCwd: activeSession?.cwd,
+        previousCwd: providerSession?.cwd,
         desiredCwd: effectiveCwd,
         cwdChanged,
         modelChanged,
@@ -880,7 +916,22 @@ const make = Effect.gen(function* () {
     }
 
     // Orchestration turn ids are not provider turn ids, so interrupt by session.
-    yield* providerService.interruptTurn({ threadId: event.payload.threadId });
+    yield* providerService.interruptTurn({ threadId: event.payload.threadId }).pipe(
+      Effect.catchCause(() => Effect.void),
+    );
+
+    if (thread.session && thread.session.status !== "stopped") {
+      yield* setThreadSession({
+        threadId: thread.id,
+        session: {
+          ...thread.session,
+          status: "ready",
+          activeTurnId: null,
+          updatedAt: event.payload.createdAt,
+        },
+        createdAt: event.payload.createdAt,
+      });
+    }
   });
 
   const processApprovalResponseRequested = Effect.fn("processApprovalResponseRequested")(function* (

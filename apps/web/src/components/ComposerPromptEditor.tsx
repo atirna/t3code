@@ -1,5 +1,7 @@
 import { LexicalComposer, type InitialConfigType } from "@lexical/react/LexicalComposer";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
+import { BotIcon } from "lucide-react";
+import { agentDisplayLabel, type AgentHandle, isAgentHandle } from "@t3tools/shared/agentRouting";
 import { ContentEditable } from "@lexical/react/LexicalContentEditable";
 import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary";
 import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin";
@@ -68,6 +70,7 @@ import { basenameOfPath } from "~/pierre-icons";
 import {
   COMPOSER_INLINE_CHIP_ICON_CLASS_NAME,
   COMPOSER_INLINE_CHIP_LABEL_CLASS_NAME,
+  COMPOSER_INLINE_AGENT_CHIP_CLASS_NAME,
   COMPOSER_INLINE_SKILL_CHIP_CLASS_NAME,
   SKILL_CHIP_ICON_SVG,
 } from "./composerInlineChip";
@@ -108,6 +111,15 @@ type SerializedComposerSkillNode = Spread<
     skillLabel?: string;
     skillDescription?: string;
     type: "composer-skill";
+    version: 1;
+  },
+  SerializedLexicalNode
+>;
+
+type SerializedComposerAgentNode = Spread<
+  {
+    agentHandle: AgentHandle;
+    type: "composer-agent";
     version: 1;
   },
   SerializedLexicalNode
@@ -354,6 +366,78 @@ function $createComposerSkillNode(
   return $applyNodeReplacement(new ComposerSkillNode(skillName, skillLabel, skillDescription));
 }
 
+function ComposerAgentDecorator(props: { agentHandle: AgentHandle }) {
+  return (
+    <span
+      className={COMPOSER_INLINE_AGENT_CHIP_CLASS_NAME}
+      contentEditable={false}
+      spellCheck={false}
+      data-composer-agent-chip="true"
+    >
+      <BotIcon aria-hidden="true" className={COMPOSER_INLINE_CHIP_ICON_CLASS_NAME} />
+      <span className={COMPOSER_INLINE_CHIP_LABEL_CLASS_NAME}>
+        @{agentDisplayLabel(props.agentHandle)}
+      </span>
+    </span>
+  );
+}
+
+class ComposerAgentNode extends DecoratorNode<React.ReactElement> {
+  __agentHandle: AgentHandle;
+
+  static override getType(): string {
+    return "composer-agent";
+  }
+
+  static override clone(node: ComposerAgentNode): ComposerAgentNode {
+    return new ComposerAgentNode(node.__agentHandle, node.__key);
+  }
+
+  static override importJSON(serializedNode: SerializedComposerAgentNode): ComposerAgentNode {
+    return $createComposerAgentNode(serializedNode.agentHandle).updateFromJSON(serializedNode);
+  }
+
+  constructor(agentHandle: AgentHandle, key?: NodeKey) {
+    super(key);
+    this.__agentHandle = agentHandle;
+  }
+
+  override exportJSON(): SerializedComposerAgentNode {
+    return {
+      ...super.exportJSON(),
+      agentHandle: this.__agentHandle,
+      type: "composer-agent",
+      version: 1,
+    };
+  }
+
+  override createDOM(): HTMLElement {
+    const dom = document.createElement("span");
+    dom.className = "inline-flex align-middle leading-none";
+    return dom;
+  }
+
+  override updateDOM(): false {
+    return false;
+  }
+
+  override getTextContent(): string {
+    return `@${this.__agentHandle}`;
+  }
+
+  override isInline(): true {
+    return true;
+  }
+
+  override decorate(): React.ReactElement {
+    return <ComposerAgentDecorator agentHandle={this.__agentHandle} />;
+  }
+}
+
+function $createComposerAgentNode(agentHandle: AgentHandle): ComposerAgentNode {
+  return $applyNodeReplacement(new ComposerAgentNode(agentHandle));
+}
+
 function ComposerTerminalContextDecorator(props: { context: TerminalContextDraft }) {
   return <ComposerPendingTerminalContextChip context={props.context} />;
 }
@@ -420,12 +504,14 @@ function $createComposerTerminalContextNode(
 
 type ComposerInlineTokenNode =
   | ComposerMentionNode
+  | ComposerAgentNode
   | ComposerSkillNode
   | ComposerTerminalContextNode;
 
 function isComposerInlineTokenNode(candidate: unknown): candidate is ComposerInlineTokenNode {
   return (
     candidate instanceof ComposerMentionNode ||
+    candidate instanceof ComposerAgentNode ||
     candidate instanceof ComposerSkillNode ||
     candidate instanceof ComposerTerminalContextNode
   );
@@ -827,6 +913,10 @@ function $setComposerEditorPrompt(
       paragraph.append($createComposerMentionNode(segment.path));
       continue;
     }
+    if (segment.type === "agent" && isAgentHandle(segment.handle)) {
+      paragraph.append($createComposerAgentNode(segment.handle));
+      continue;
+    }
     if (segment.type === "skill") {
       const metadata = skillMetadata.get(segment.name);
       paragraph.append(
@@ -844,7 +934,9 @@ function $setComposerEditorPrompt(
       }
       continue;
     }
-    $appendTextWithLineBreaks(paragraph, segment.text);
+    if (segment.type === "text") {
+      $appendTextWithLineBreaks(paragraph, segment.text);
+    }
   }
 }
 
@@ -1661,7 +1753,7 @@ export function ComposerPromptEditor({
     () => ({
       namespace: "t3tools-composer-editor",
       editable: true,
-      nodes: [ComposerMentionNode, ComposerSkillNode, ComposerTerminalContextNode],
+      nodes: [ComposerMentionNode, ComposerAgentNode, ComposerSkillNode, ComposerTerminalContextNode],
       editorState: () => {
         $setComposerEditorPrompt(
           initialValueRef.current,
